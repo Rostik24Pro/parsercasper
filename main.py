@@ -31,24 +31,38 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = "8827078512:AAGZ-ycRpRgyhtoKZt5v1T5Oq--VTfqhaRE"
-ADMIN_ID = 8996556086
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Обязательно задай актуальный BOT_TOKEN в Environment на Render (или вставь свой валидный токен ниже)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8827078512:AAGuQQ8ql4ZQuD-lchKZ6snZcZ7TbQkj9E0").strip()
+
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.environ.get("ADMIN_IDS", "8996556086,8840936607").split(",")
+    if x.strip().isdigit()
+}
 
 # Акция: 1 день парсера = 15 звёзд
 PROMO_PRICE_STARS = 15
 PROMO_DAYS = 1
-ADMIN_CONTACT_URL = "https://t.me/RBF66"
+ADMIN_CONTACT_URL = os.environ.get("ADMIN_CONTACT_URL", "https://t.me/RBF66").strip()
 
 # MTProto данные
-API_ID = 28104922
-API_HASH = "64bb1fb27955fa5f717269697d4c5b32"
-SESSION_NAME = "twink_nft_session"
+API_ID = int(os.environ.get("API_ID", "28104922"))
+API_HASH = os.environ.get("API_HASH", "64bb1fb27955fa5f717269697d4c5b32").strip()
+_raw_session = os.environ.get("SESSION_NAME", "twink_nft_session").strip()
+SESSION_NAME = _raw_session if os.path.isabs(_raw_session) else os.path.join(BASE_DIR, _raw_session)
 
-# Сколько сообщений дополнительно просмотреть в больших чатах, если полный список участников ограничен
-HISTORY_FALLBACK_MESSAGES = 3000
-SCAN_CONCURRENCY = 8
+# Лимиты и таймауты сканирования
+MAX_PARTICIPANTS = int(os.environ.get("MAX_PARTICIPANTS", "1500"))
+HISTORY_FALLBACK_MESSAGES = int(os.environ.get("HISTORY_FALLBACK_MESSAGES", "2000"))
+SCAN_CONCURRENCY = int(os.environ.get("SCAN_CONCURRENCY", "6"))
+REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "12.0"))
 
-DB_PATH = "nft_group_scanner_v10.db"
+_raw_db = os.environ.get("DB_PATH", "nft_group_scanner_v10.db").strip()
+DB_PATH = _raw_db if os.path.isabs(_raw_db) else os.path.join(BASE_DIR, _raw_db)
+
+CODE_PATTERN = re.compile(r"^NFT1D-[0-9A-Fa-f]{6,12}$")
 # =============================================
 
 
@@ -75,6 +89,14 @@ EXPIRED_SUB_MESSAGE = (
     "Купите подписку для пользования ботом.\n"
     f"Для покупки подписки вам нужно связаться с администратором парсера - {ADMIN_CONTACT_URL}"
 )
+
+user_filters: Dict[int, GroupFilter] = {}
+user_results: Dict[int, List[dict]] = {}
+user_ui_msgs: Dict[int, List[int]] = {}
+
+
+def _now_ts() -> int:
+    return int(time.time())
 
 
 async def safe_answer(callback: CallbackQuery, text: Optional[str] = None, show_alert: bool = False) -> None:
@@ -107,6 +129,9 @@ def track_ui_msg(uid: int, message_id: int) -> None:
 
 # ================= БАЗА ДАННЫХ =================
 def _connect_db():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     return aiosqlite.connect(DB_PATH, timeout=15.0)
 
 
@@ -166,12 +191,13 @@ async def get_user(user_id: int, username: Optional[str] = None) -> dict:
 
 
 def is_subscription_active(user: dict, now: Optional[int] = None) -> bool:
-    ts = now if now is not None else int(time.time())
-    return int(user.get("sub_until") or 0) > ts
+    ts = now if now is not None else _now_ts()
+    sub_until = int(user.get("sub_until") or 0)
+    return sub_until > ts
 
 
 def format_sub_status(user: dict) -> str:
-    now = int(time.time())
+    now = _now_ts()
     sub_until = int(user.get("sub_until") or 0)
     if sub_until > now:
         rem_sec = sub_until - now
@@ -203,8 +229,7 @@ async def add_viewed(user_id: int, delta: int = 1) -> None:
 
 
 async def create_one_day_code(admin_id: int) -> str:
-    """Создаёт одноразовый код активации только на 1 день (86400 сек)."""
-    now = int(time.time())
+    now = _now_ts()
     code = f"NFT1D-{secrets.token_hex(4).upper()}"
     async with _connect_db() as db:
         await db.execute("PRAGMA busy_timeout=10000;")
@@ -221,7 +246,7 @@ async def create_one_day_code(admin_id: int) -> str:
 
 async def redeem_one_day_code(user_id: int, username: Optional[str], raw_code: str) -> Tuple[bool, str, Optional[int]]:
     code = raw_code.strip().upper()
-    now = int(time.time())
+    now = _now_ts()
     one_day_sec = PROMO_DAYS * 86400
 
     async with _connect_db() as db:
@@ -232,7 +257,7 @@ async def redeem_one_day_code(user_id: int, username: Optional[str], raw_code: s
             row = await cur.fetchone()
 
         if not row:
-            return False, "Код активации не найден.", None
+            return False, "Код активации не найден (если сервис перезапускался — создайте новый код).", None
 
         if int(row["used"] or 0) != 0:
             return False, "Этот код уже был использован другим пользователем.", None
@@ -278,39 +303,21 @@ async def redeem_one_day_code(user_id: int, username: Optional[str], raw_code: s
 
 # ================= MTProto СЕССИЯ И ПАРСИНГ ПОДАРКОВ =================
 tg_client: Optional[TelegramClient] = None
+session_lock = asyncio.Lock()
 anim_cache: Dict[str, Tuple[bytes, str]] = {}
 photo_cache: Dict[str, bytes] = {}
 
 
-def _remove_session_files() -> None:
-    for ext in ("", "-journal"):
-        for base in (SESSION_NAME, "nft_scanner_session"):
-            p = f"{base}.session{ext}"
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
-
-
-async def reset_and_login_session() -> Tuple[Optional[TelegramClient], str]:
-    global tg_client
-    if tg_client is not None:
-        try:
-            await tg_client.disconnect()
-        except Exception:
-            pass
-        tg_client = None
-
-    _remove_session_files()
-
-    if not API_ID or not API_HASH:
-        return None, "Не указаны API_ID и API_HASH в настройках."
-
-    client = TelegramClient(SESSION_NAME, int(API_ID), str(API_HASH))
-    await client.start()
-    tg_client = client
-    return client, "Сессия успешно авторизована."
+def _build_client() -> TelegramClient:
+    return TelegramClient(
+        SESSION_NAME,
+        int(API_ID),
+        str(API_HASH),
+        timeout=REQUEST_TIMEOUT,
+        request_retries=2,
+        connection_retries=2,
+        flood_sleep_threshold=30,
+    )
 
 
 async def ensure_session() -> Tuple[Optional[TelegramClient], Optional[str]]:
@@ -318,17 +325,33 @@ async def ensure_session() -> Tuple[Optional[TelegramClient], Optional[str]]:
     if not API_ID or not API_HASH:
         return None, "Не заданы API_ID и API_HASH."
 
-    if tg_client is None:
-        tg_client = TelegramClient(SESSION_NAME, int(API_ID), str(API_HASH))
+    async with session_lock:
+        if tg_client is None:
+            tg_client = _build_client()
 
+        try:
+            if not tg_client.is_connected():
+                await asyncio.wait_for(tg_client.connect(), timeout=REQUEST_TIMEOUT)
+            authorized = await asyncio.wait_for(tg_client.is_user_authorized(), timeout=REQUEST_TIMEOUT)
+            if not authorized:
+                return None, "Сессия не авторизована. Проверьте файл .session в репозитории."
+            return tg_client, None
+        except asyncio.TimeoutError:
+            return None, "Превышено время подключения к Telegram MTProto."
+        except Exception as e:
+            return None, f"Ошибка сессии: {e}"
+
+
+async def check_session_status() -> Tuple[bool, str]:
+    client, err = await ensure_session()
+    if client is None:
+        return False, err or "Сессия не готова."
     try:
-        if not tg_client.is_connected():
-            await tg_client.connect()
-        if not await tg_client.is_user_authorized():
-            return None, "Сессия не авторизована. Администратор должен нажать «Войти в сессию»."
-        return tg_client, None
+        me = await asyncio.wait_for(client.get_me(), timeout=REQUEST_TIMEOUT)
+        uname = f"@{me.username}" if getattr(me, "username", None) else f"ID {me.id}"
+        return True, f"Сессия активна ({uname})."
     except Exception as e:
-        return None, str(e)
+        return False, f"Ошибка проверки сессии: {e}"
 
 
 def normalize_group_link(raw: str) -> Optional[str]:
@@ -467,12 +490,23 @@ async def _fetch_user_gifts_full(client: TelegramClient, user_id: int) -> List[d
     seen_gift_keys: Set[str] = set()
     offset = ""
 
-    for _ in range(15):
+    try:
+        peer = await asyncio.wait_for(client.get_input_entity(user_id), timeout=REQUEST_TIMEOUT)
+    except Exception:
+        return []
+
+    for _ in range(10):
         try:
-            peer = await client.get_input_entity(user_id)
-            res = await client(req_cls(peer=peer, offset=offset, limit=100))
+            res = await asyncio.wait_for(
+                client(req_cls(peer=peer, offset=offset, limit=100)),
+                timeout=REQUEST_TIMEOUT,
+            )
         except FloodWaitError as fw:
-            await asyncio.sleep(fw.seconds + 1)
+            if fw.seconds <= 15:
+                await asyncio.sleep(fw.seconds + 1)
+                continue
+            break
+        except asyncio.TimeoutError:
             break
         except Exception:
             break
@@ -511,10 +545,6 @@ def _matches_filter(gift: dict, flt: GroupFilter) -> bool:
 async def scan_full_group(
     flt: GroupFilter, progress_cb=None
 ) -> Tuple[List[dict], Optional[str]]:
-    """
-    Сканирует участников группы и гарантирует, что один и тот же человек
-    попадает в выдачу только один раз.
-    """
     norm_link = normalize_group_link(flt.group_link or "")
     if not norm_link:
         return [], "Укажите корректную ссылку на группу."
@@ -524,34 +554,50 @@ async def scan_full_group(
         return [], err
 
     invite_match = re.search(r"t\.me/\+([A-Za-z0-9_-]+)", norm_link)
-    if invite_match:
-        try:
-            updates = await client(ImportChatInviteRequest(invite_match.group(1)))
-            entity = updates.chats[0]
-        except Exception:
-            entity = await client.get_entity(norm_link)
-    else:
-        entity = await client.get_entity(norm_link)
-        try:
-            await client(JoinChannelRequest(entity))
-        except Exception:
-            pass
+    try:
+        if invite_match:
+            try:
+                updates = await asyncio.wait_for(
+                    client(ImportChatInviteRequest(invite_match.group(1))),
+                    timeout=REQUEST_TIMEOUT,
+                )
+                entity = updates.chats[0]
+            except Exception:
+                entity = await asyncio.wait_for(client.get_entity(norm_link), timeout=REQUEST_TIMEOUT)
+        else:
+            entity = await asyncio.wait_for(client.get_entity(norm_link), timeout=REQUEST_TIMEOUT)
+            try:
+                await asyncio.wait_for(client(JoinChannelRequest(entity)), timeout=REQUEST_TIMEOUT)
+            except Exception:
+                pass
+    except Exception as e:
+        return [], f"Не удалось открыть чат: {e}"
+
+    if progress_cb:
+        await progress_cb("collect", 0, MAX_PARTICIPANTS, 0)
 
     users_by_id: Dict[int, object] = {}
 
     try:
-        async for p in client.iter_participants(entity, aggressive=True):
+        async for p in client.iter_participants(entity, limit=MAX_PARTICIPANTS):
             if getattr(p, "bot", False) or getattr(p, "deleted", False):
                 continue
             users_by_id[p.id] = p
+            if progress_cb and len(users_by_id) % 100 == 0:
+                await progress_cb("collect", len(users_by_id), MAX_PARTICIPANTS, 0)
     except ChatAdminRequiredError:
         pass
+    except FloodWaitError as fw:
+        if fw.seconds <= 15:
+            await asyncio.sleep(fw.seconds + 1)
     except Exception:
         pass
 
-    if len(users_by_id) < 500:
+    if len(users_by_id) < 200:
         try:
             async for m in client.iter_messages(entity, limit=HISTORY_FALLBACK_MESSAGES):
+                if len(users_by_id) >= MAX_PARTICIPANTS:
+                    break
                 sender = getattr(m, "sender", None)
                 if sender is None:
                     continue
@@ -573,7 +619,10 @@ async def scan_full_group(
 
     total_p = len(candidates)
     if total_p == 0:
-        return [], "Не удалось получить список участников (возможно, участники полностью скрыты)."
+        return [], "Не удалось получить список участников (возможно, участники скрыты или чат пуст)."
+
+    if progress_cb:
+        await progress_cb("scan", 0, total_p, 0)
 
     found: List[dict] = []
     seen_owners: Set[int] = set()
@@ -586,7 +635,10 @@ async def scan_full_group(
         async with sem:
             gifts = await _fetch_user_gifts_full(client, p.id)
             matched_gifts = [g for g in gifts if _matches_filter(g, flt)]
-            full_name = " ".join(filter(None, [getattr(p, "first_name", None), getattr(p, "last_name", None)])).strip() or "Без имени"
+            full_name = (
+                " ".join(filter(None, [getattr(p, "first_name", None), getattr(p, "last_name", None)])).strip()
+                or "Без имени"
+            )
 
             async with lock:
                 checked += 1
@@ -602,8 +654,8 @@ async def scan_full_group(
                             **best_gift,
                         }
                     )
-                if progress_cb and (checked % 50 == 0 or checked == total_p):
-                    await progress_cb(checked, total_p, len(found))
+                if progress_cb and (checked % 25 == 0 or checked == total_p):
+                    await progress_cb("scan", checked, total_p, len(found))
 
     await asyncio.gather(*(worker(p, pr) for p, pr in candidates))
     return found, None
@@ -636,7 +688,7 @@ async def fetch_real_gift_animation(item: dict) -> Tuple[Optional[bytes], str]:
 
     try:
         raw_buf = io.BytesIO()
-        await client.download_media(media_obj, file=raw_buf)
+        await asyncio.wait_for(client.download_media(media_obj, file=raw_buf), timeout=REQUEST_TIMEOUT)
         raw_bytes = raw_buf.getvalue()
         if not raw_bytes:
             return None, ""
@@ -696,7 +748,7 @@ async def fetch_real_gift_image(item: dict) -> Optional[bytes]:
     if client is not None and media_obj is not None:
         try:
             buf = io.BytesIO()
-            await client.download_media(media_obj, file=buf, thumb=-1)
+            await asyncio.wait_for(client.download_media(media_obj, file=buf, thumb=-1), timeout=REQUEST_TIMEOUT)
             data = buf.getvalue()
             if data:
                 if cache_key:
@@ -720,11 +772,11 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="▪ Инфо", callback_data="info"),
         ],
     ]
-    if user_id == ADMIN_ID:
+    if user_id in ADMIN_IDS:
         rows.append(
             [
                 InlineKeyboardButton(text="+ Создать код активации", callback_data="admin_create_code"),
-                InlineKeyboardButton(text="↻ Войти в сессию", callback_data="admin_login_session"),
+                InlineKeyboardButton(text="↻ Статус сессии", callback_data="admin_check_session"),
             ]
         )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -818,9 +870,6 @@ def card_kb(item: dict, idx: int, total: int) -> InlineKeyboardMarkup:
 
 # ================= РОУТЕР И ХЕНДЛЕРЫ =================
 router = Router()
-user_filters: Dict[int, GroupFilter] = {}
-user_results: Dict[int, List[dict]] = {}
-user_ui_msgs: Dict[int, List[int]] = {}
 
 
 def get_flt(uid: int) -> GroupFilter:
@@ -905,7 +954,7 @@ async def cb_back_main(callback: CallbackQuery, state: FSMContext, bot: Bot) -> 
 
 @router.callback_query(F.data == "admin_create_code")
 async def cb_admin_create_code(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         await safe_answer(callback, "Доступ запрещён", show_alert=True)
         return
     await safe_answer(callback, "Код создан")
@@ -939,15 +988,19 @@ async def cb_enter_code(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
     track_ui_msg(uid, msg.message_id)
 
 
-@router.message(BotStates.waiting_activation_code)
-async def msg_activation_code(message: Message, state: FSMContext, bot: Bot) -> None:
+async def _process_code_input(message: Message, state: FSMContext, bot: Bot, raw_code: str) -> None:
     uid = message.from_user.id
     await safe_delete_msg(bot, message.chat.id, message.message_id)
-    raw_code = (message.text or "").strip()
-    if not raw_code:
+    cleaned = raw_code.strip()
+    if not cleaned:
         return
 
-    ok, status_text, _ = await redeem_one_day_code(uid, message.from_user.username, raw_code)
+    try:
+        ok, status_text, _ = await redeem_one_day_code(uid, message.from_user.username, cleaned)
+    except Exception as e:
+        print(f"[ERR] redeem_one_day_code failed for {uid}: {e}")
+        ok, status_text = False, "Ошибка при проверке кода. Попробуйте ещё раз."
+
     await state.clear()
     await cleanup_user_ui(bot, message.chat.id, uid)
 
@@ -960,22 +1013,25 @@ async def msg_activation_code(message: Message, state: FSMContext, bot: Bot) -> 
     track_ui_msg(uid, msg.message_id)
 
 
-@router.callback_query(F.data == "admin_login_session")
-async def cb_admin_login_session(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.from_user.id != ADMIN_ID:
+@router.message(BotStates.waiting_activation_code)
+async def msg_activation_code(message: Message, state: FSMContext, bot: Bot) -> None:
+    await _process_code_input(message, state, bot, message.text or "")
+
+
+@router.message(F.text.regexp(CODE_PATTERN))
+async def msg_direct_activation_code(message: Message, state: FSMContext, bot: Bot) -> None:
+    await _process_code_input(message, state, bot, message.text or "")
+
+
+@router.callback_query(F.data == "admin_check_session")
+async def cb_admin_check_session(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.from_user.id not in ADMIN_IDS:
         await safe_answer(callback, "Доступ запрещён", show_alert=True)
         return
-    await safe_answer(callback, "Запуск входа в сессию...")
+    await safe_answer(callback, "Проверяю сессию...")
+    ok, status_txt = await check_session_status()
     await cleanup_user_ui(bot, callback.message.chat.id, callback.from_user.id)
-    wait_msg = await callback.message.answer(
-        "<b>ВХОД В СЕССИЮ</b>\n"
-        "────────────────────────────\n"
-        "Введите номер телефона и код подтверждения в терминале, где запущен бот.",
-        parse_mode="HTML",
-    )
-    client, status_txt = await reset_and_login_session()
-    await safe_delete_msg(bot, callback.message.chat.id, wait_msg.message_id)
-    prefix = "✓" if client else "✕"
+    prefix = "✓" if ok else "✕"
     res_msg = await callback.message.answer(
         f"{prefix} {status_txt}",
         reply_markup=main_menu_kb(callback.from_user.id),
@@ -1211,16 +1267,24 @@ async def cb_run_group_scan(callback: CallbackQuery, state: FSMContext, bot: Bot
         parse_mode="HTML",
     )
 
-    async def on_progress(checked: int, total_p: int, found_cnt: int) -> None:
+    async def on_progress(stage: str, checked: int, total_p: int, found_cnt: int) -> None:
         try:
-            await status_msg.edit_text(
-                f"<b>СКАНИРОВАНИЕ ГРУППЫ</b>\n"
-                f"────────────────────────────\n"
-                f"▸ Цель: <b>{flt.group_link}</b>\n"
-                f"▸ Проверено: <code>{checked} / {total_p}</code>\n"
-                f"▸ Найдено владельцев NFT: <b>{found_cnt}</b>",
-                parse_mode="HTML",
-            )
+            if stage == "collect":
+                txt = (
+                    f"<b>СКАНИРОВАНИЕ ГРУППЫ</b>\n"
+                    f"────────────────────────────\n"
+                    f"▸ Цель: <b>{flt.group_link}</b>\n"
+                    f"▸ Собрано участников: <code>{checked} / {total_p}</code>"
+                )
+            else:
+                txt = (
+                    f"<b>СКАНИРОВАНИЕ ГРУППЫ</b>\n"
+                    f"────────────────────────────\n"
+                    f"▸ Цель: <b>{flt.group_link}</b>\n"
+                    f"▸ Проверено: <code>{checked} / {total_p}</code>\n"
+                    f"▸ Найдено владельцев NFT: <b>{found_cnt}</b>"
+                )
+            await status_msg.edit_text(txt, parse_mode="HTML")
         except Exception:
             pass
 
@@ -1344,3 +1408,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
